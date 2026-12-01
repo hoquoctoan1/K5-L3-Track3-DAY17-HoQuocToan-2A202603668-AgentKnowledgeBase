@@ -1,15 +1,8 @@
-"""Part 3 — Agentic retrieval with a *sufficient context* check.
-
-Flat RAG retrieves once and hopes. Here a cheap controller model looks at the evidence
-gathered so far and decides (Joren et al., "Sufficient Context", ICLR 2025):
-
-    sufficient?  -> answer
-    otherwise    -> one more action: search(new query) | open_page(slug) | follow_links(slug)
-
-until the evidence is sufficient or the step budget runs out.
-
-    python -m kb.agentic_rag "Can I use the 3D view together with map mode?"
-"""
+"""Part 3 — Agent tự quyết định có cần tìm thêm bằng chứng trước khi trả lời.
+Evidence là nội dung đã thu thập; judge dùng model fast kiểm tra đủ mọi ý chưa.
+Các công cụ: search tìm đoạn, open_page đọc trang, follow_links liệt kê trang liên quan.
+Luồng dự kiến: tìm ban đầu -> đánh giá -> gọi công cụ -> lặp hoặc trả lời.
+judge điều khiển việc tìm kiếm; answer quản lý vòng lặp và tạo câu trả lời cuối."""
 from __future__ import annotations
 
 import json
@@ -21,8 +14,8 @@ from .crawl import load_pages
 from .flat_rag import format_chunks, generate
 from .retriever import get_retriever
 
-MAX_EVIDENCE_CHARS = 14000      # what the controller and the generator get to see
-PAGE_CHARS = 5000               # open_page truncates long pages
+MAX_EVIDENCE_CHARS = 14000      # Giới hạn ngữ cảnh cho cả model điều phối và model trả lời
+PAGE_CHARS = 5000               # Cắt nội dung trang dài khi dùng open_page
 
 JUDGE_SYSTEM = """You control retrieval for a question-answering agent over the Graph Nexus SDK docs.
 Look at the question and the evidence collected so far. Evidence is SUFFICIENT only if a careful reader
@@ -45,15 +38,22 @@ look for a second page that confirms or contradicts the first. Never repeat a pr
 
 @lru_cache(maxsize=1)
 def _pages() -> dict[str, dict]:
+    """Đọc corpus thành dict ánh xạ slug sang dữ liệu trang.
+    lru_cache giữ kết quả trong bộ nhớ để các công cụ không phải đọc lại file."""
     return {p["slug"]: p for p in load_pages()}
 
 
-# --------------------------------------------------------------------------- tools
+# --- Công cụ lấy bằng chứng
 def tool_search(query: str, k: int = 4) -> list[dict]:
+    """Tìm k đoạn liên quan đến query bằng Retriever.
+    Chỉ trả về id, slug và text để đưa vào kho bằng chứng (evidence) của agent."""
     return [{"id": c["id"], "slug": c["slug"], "text": c["text"]} for c in get_retriever().search(query, k)]
 
 
 def tool_open_page(slug: str) -> list[dict]:
+    """Đọc nội dung một trang theo slug; bỏ khoảng trắng và dấu [] bao quanh slug.
+    Trả về danh sách một bằng chứng với id slug#page, nội dung bị cắt ở PAGE_CHARS.
+    Nếu không tìm thấy trang thì trả về danh sách rỗng."""
     page = _pages().get(slug.strip().strip("[]"))
     if not page:
         return []
@@ -62,6 +62,9 @@ def tool_open_page(slug: str) -> list[dict]:
 
 
 def tool_follow_links(slug: str) -> list[dict]:
+    """Liệt kê các trang được liên kết từ trang có slug đã cho, kèm trang next nếu có.
+    Chỉ giữ đích tồn tại trong corpus. Kết quả là một bằng chứng dạng danh sách tên trang,
+    chưa phải nội dung các trang đích; slug không tồn tại thì trả về danh sách rỗng."""
     page = _pages().get(slug.strip().strip("[]"))
     if not page:
         return []
@@ -76,30 +79,91 @@ TOOLS = {"search": tool_search, "open_page": tool_open_page, "follow_links": too
 
 
 def _context(evidence: dict[str, dict]) -> str:
+    """Ghép các bằng chứng thành văn bản có nguồn [slug].
+    Nếu quá MAX_EVIDENCE_CHARS, giữ phần cuối của văn bản; bằng chứng cũ ở đầu có thể bị cắt."""
     text = format_chunks(list(evidence.values()))
     return text[-MAX_EVIDENCE_CHARS:] if len(text) > MAX_EVIDENCE_CHARS else text
 
 
-# --------------------------------------------------------------------------- agent
+# --- Vòng lặp điều phối agent
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
-    """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
-    keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    """Dùng model fast đánh giá bằng chứng đã đủ trả lời mọi ý chưa.
+    Đầu vào: question, evidence (dict theo id), history (các hành động đã làm).
+    Luôn trả về dict có sufficient (bool), missing (str), action (str), arg (str).
+    Các hành động hợp lệ: search, open_page, follow_links, answer.
+    Cần xử lý JSON lỗi và có kết quả dự phòng an toàn; xem HINTS.md Part 3."""
+    prompt = (
+        f"Question: {question}\n\nEvidence:\n{_context(evidence)}\n\n"
+        f"Known page slugs: {json.dumps(list(dict.fromkeys(it['slug'] for it in evidence.values())))}\n"
+        f"Previous actions: {json.dumps(history, ensure_ascii=False)}\n"
+        "Do not repeat a previous action. Return the JSON verdict."
+    )
+    raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300)
+    verdict = llm.parse_json(raw, default={})
+    if not isinstance(verdict, dict):
+        verdict = {}
+
+    # Không xem chuỗi "false" là True như bool("false") của Python.
+    value = verdict.get("sufficient", False)
+    sufficient = value is True or (isinstance(value, str) and value.lower().strip() == "true")
+    action = verdict.get("action", "answer")
+    if not isinstance(action, str) or action not in (*TOOLS, "answer"):
+        action = "answer"
+    if sufficient:
+        action = "answer"
+
+    # Phản hồi lỗi: dừng tìm kiếm có kiểm soát, không tự khẳng định đã đủ bằng chứng.
+    return {"sufficient": sufficient,
+            "missing": str(verdict.get("missing") or ("" if sufficient else "Insufficient or invalid verdict.")),
+            "action": action, "arg": str(verdict.get("arg") or "")}
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
-    """Run the loop. Returns {answer, pages, steps, sufficient, trace, context_tokens}.
+    """Điều phối vòng lặp tìm thêm ngữ cảnh rồi tạo câu trả lời.
+    Bắt đầu bằng tìm kiếm question, sau đó tối đa max_steps lần đánh giá và gọi công cụ.
+    Ghi nhận quyết định vào trace, gộp bằng chứng không trùng id và giới hạn ngữ cảnh.
+    Dừng khi judge chọn answer, hết số bước, hoặc hành động không thêm bằng chứng mới.
+    Cuối cùng gọi generate; nếu chưa đủ bằng chứng thì được phép từ chối trả lời.
+    Trả về dict gồm answer, pages, steps, sufficient, trace, context_tokens.
+    stop_reason giải thích vòng lặp dừng do quyết định, bị kẹt hay hết bước."""
+    if max_steps < 0:
+        raise ValueError("max_steps không được âm")
+    evidence = {item["id"]: item for item in tool_search(question)}
+    trace: list[dict] = []
+    sufficient = False
+    stop_reason = "max_steps"
 
-    1. Start with tool_search(question).
-    2. Up to max_steps times: verdict = judge(...); append it to the trace; stop if it says answer;
-       otherwise run TOOLS[action](arg) and add new items to the evidence (dedupe by id).
-       If an action adds nothing new, stop (the agent is stuck).
-    3. generate(question, context). Record whether the last verdict was sufficient: that is the
-       signal for *selective generation* (you may abstain when it is False).
-    """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        step = {**verdict, "added": []}
+        trace.append(step)
+        sufficient = verdict["sufficient"]
+        action, arg = verdict["action"], verdict["arg"].strip()
+        if action == "answer":
+            stop_reason = "answer"
+            break
+        if not arg:
+            stop_reason = "stuck"
+            break
+
+        # Chỉ thêm id mới: hành động không có bằng chứng mới phải dừng.
+        added = []
+        for item in TOOLS[action](arg):
+            if item["id"] not in evidence:
+                evidence[item["id"]] = item
+                added.append(item["id"])
+        step["added"] = added
+        if not added:
+            stop_reason = "stuck"
+            break
+
+    # Cùng một hàm cắt ngữ cảnh được dùng cho judge và generator.
+    # Nếu hết bước sau khi gọi tool, sufficient vẫn False vì chưa có đánh giá mới.
+    context = _context(evidence)
+    return {"answer": generate(question, context),
+            "pages": list(dict.fromkeys(item["slug"] for item in evidence.values())),
+            "steps": len(trace), "sufficient": sufficient, "trace": trace,
+            "context_tokens": llm.approx_tokens(context), "stop_reason": stop_reason}
 
 
 if __name__ == "__main__":

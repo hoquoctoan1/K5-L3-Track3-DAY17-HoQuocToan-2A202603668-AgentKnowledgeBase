@@ -1,18 +1,10 @@
-"""Part 5 — Build a knowledge graph in three layers.
-
-  (a) deterministic  free, exact, from crawl metadata (no LLM):
-        Page -IN_SECTION-> Section        Page -NEXT-> Page        Page -LINKS_TO-> Page
-        Page -MENTIONS-> Symbol           Symbol -MEMBER_OF-> Object (Chart.load -> Chart)
-  (b) llm            ontology-constrained triple extraction, one call per page (strong model):
-        only ENTITY_TYPES and RELATIONS below are accepted; every triple must carry an evidence
-        quote that really occurs in the page (cheap anti-hallucination check)
-  (c) derived        computed from (a)+(b): Entity -MENTIONED_IN-> Page, Page -RELATED-> Page
-  (stretch) similar  Entity -SIMILAR_TO-> Entity of the same type that co-occur on the same pages
-
-    python -m kb.graph_build --no-llm      # layer (a) only, instant
-    python -m kb.graph_build               # all layers (~110 strong calls, cached)
-
-Outputs: out/graph.json (node-link), out/graph.graphml (Gephi/yEd), out/triples.jsonl.
+"""Part 5 — Dựng knowledge graph (đồ thị tri thức) theo ba lớp.
+Node biểu diễn trang, symbol API hoặc thực thể; cạnh biểu diễn quan hệ có nguồn.
+(a) deterministic: lấy từ metadata, không cần LLM.
+(b) llm: trích triple (head, relation, tail), kiểm danh mục quan hệ và bằng chứng.
+(c) derived: suy ra trang nhắc thực thể và các trang có thực thể chung.
+Ba lớp bắt buộc và lớp similar tùy chọn đều đã triển khai.
+Xuất out/graph.json, out/graph.graphml; lưu triple riêng để dùng lại.
 """
 from __future__ import annotations
 
@@ -20,6 +12,7 @@ import argparse
 import json
 import re
 from collections import Counter, defaultdict
+from itertools import combinations
 
 import networkx as nx
 
@@ -51,17 +44,22 @@ docs without parentheses (chart.layout, GraphNexus.mode), options by name (selfL
 their page name (map mode, 3D view, PDF export). Skip anything not stated on the page."""
 
 
-# -------------------------------------------------------------------- helpers
+# --- Hàm hỗ trợ
 def canon(name: str) -> str:
-    """Normalise an entity name to a node id: 'Chart.layout()' -> 'chart.layout'."""
+    """Chuẩn hóa tên thực thể để so khớp node: bỏ dấu nháy/backtick, phần ngoặc cuối,
+    gộp khoảng trắng và chuyển chữ thường. Ví dụ Chart.layout() -> chart.layout.
+    """
     name = re.sub(r"[`'\"]", "", name).strip()
     name = re.sub(r"\(.*?\)$", "", name).strip()
     return re.sub(r"\s+", " ", name).lower()
 
 
 def evidence_ok(evidence: str, page_text: str, min_overlap: float = 0.7) -> bool:
-    """True if the quote really comes from the page: exact substring (whitespace/case-insensitive)
-    or at least `min_overlap` of its words appear in the page."""
+    """Kiểm tra sơ bộ trích dẫn evidence có được hỗ trợ bởi page_text hay không.
+    Bỏ khác biệt hoa thường/khoảng trắng; loại trích dẫn ngắn hơn 8 ký tự.
+    Chấp nhận khi là chuỗi con chính xác hoặc tỷ lệ từ nằm trong trang >= min_overlap.
+    Trả về bool. Đây là bộ lọc đơn giản, không chứng minh quan hệ được diễn giải đúng.
+    """
     norm = lambda s: re.sub(r"\s+", " ", s.lower()).strip()
     ev, page = norm(evidence), norm(page_text)
     if len(ev) < 8:
@@ -73,29 +71,89 @@ def evidence_ok(evidence: str, page_text: str, min_overlap: float = 0.7) -> bool
     return bool(words) and sum(w in page_words for w in words) / len(words) >= min_overlap
 
 
-# ------------------------------------------------------------------ (a) layer
+# --- (a) Lớp lấy trực tiếp từ metadata
 def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
-    """Add Page, Section, Symbol and Object nodes and the five deterministic edge types.
-
-    Node ids: "page:<slug>", "section:<name>", "sym:<Chart.load>", "obj:<Chart>".
-    Node attributes: type (Page/Section/Symbol/Object), label; pages also get title and section.
-    Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
-    Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
+    """Thêm node và cạnh từ metadata, không gọi LLM; sửa trực tiếp g.
+    Node: page:<slug>, section:<name>, sym:<Chart.load>, obj:<Chart>.
+    Thuộc tính node gồm type, label; trang có thêm title, section.
+    Cạnh gồm IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF; thuộc tính relation,
+    layer="deterministic", source (slug hoặc api). NEXT/LINKS_TO chỉ trỏ đến trang có trong pages.
+    Không trả về đồ thị mới; khóa cạnh theo quan hệ để tránh lặp khi gọi lại.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    known = {page["slug"] for page in pages}
+    # Tạo mọi node trang trước để các cạnh chỉ trỏ đến trang có metadata đầy đủ.
+    for page in pages:
+        g.add_node(f"page:{page['slug']}", type="Page", label=page["title"],
+                   title=page["title"], section=page.get("section", ""))
+    for page in pages:
+        slug = page["slug"]
+        node = f"page:{slug}"
+        section = page.get("section", "")
+        section_node = f"section:{section}"
+        g.add_node(section_node, type="Section", label=section)
+        g.add_edge(node, section_node, key="IN_SECTION", relation="IN_SECTION",
+                   layer="deterministic", source=slug)
+        # NEXT và LINKS_TO có thể cùng nối một cặp trang nhưng là hai quan hệ khác nhau.
+        targets = [("NEXT", page.get("next", ""))]
+        targets.extend(("LINKS_TO", target) for target in page.get("links", []))
+        for relation, target in targets:
+            if target in known:
+                g.add_edge(node, f"page:{target}", key=relation, relation=relation,
+                           layer="deterministic", source=slug)
+        for symbol in set(page.get("symbols", [])):
+            symbol_node = f"sym:{symbol}"
+            g.add_node(symbol_node, type="Symbol", label=symbol)
+            g.add_edge(node, symbol_node, key="MENTIONS", relation="MENTIONS",
+                       layer="deterministic", source=slug)
+            # Chart.load thuộc object Chart; symbol không có dấu chấm không cần object riêng.
+            if "." in symbol:
+                owner = symbol.split(".", 1)[0]
+                owner_node = f"obj:{owner}"
+                g.add_node(owner_node, type="Object", label=owner)
+                g.add_edge(symbol_node, owner_node, key="MEMBER_OF", relation="MEMBER_OF",
+                           layer="deterministic", source="api")
 
 
-# ------------------------------------------------------------------ (b) layer
+# --- (b) Lớp trích bằng LLM
 def extract_triples(page: dict) -> list[dict]:
-    """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
-    relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
-    "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    """Dùng model strong với EXTRACT_SYSTEM trích quan hệ từ một trang.
+    Trả về danh sách triple hợp lệ: relation thuộc RELATIONS, head/tail không rỗng,
+    evidence_ok đạt. Chuẩn hóa loại thực thể không biết thành Feature; gắn source là slug.
+    JSON lỗi hoặc không phải mảng trả về danh sách rỗng.
+    """
+    prompt = (f"Title: {page['title']}\nSlug: {page['slug']}\n"
+              f"Section: {page.get('section', '')}\n\nMarkdown:\n{page['markdown']}")
+    raw = llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong", max_tokens=3000)
+    candidates = llm.parse_json(raw, default=[])
+    if not isinstance(candidates, list):
+        return []
+    valid = []
+    for triple in candidates:
+        if not isinstance(triple, dict):
+            continue
+        head, tail = triple.get("head"), triple.get("tail")
+        relation, evidence = triple.get("relation"), triple.get("evidence")
+        if not isinstance(head, str) or not isinstance(tail, str) or not canon(head) or not canon(tail):
+            continue
+        if not isinstance(relation, str) or relation not in RELATIONS:
+            continue
+        if not isinstance(evidence, str) or not evidence_ok(evidence, page["markdown"]):
+            continue
+        # Loại không thuộc ontology dùng Feature theo hợp đồng hàm của lab.
+        head_type, tail_type = triple.get("head_type"), triple.get("tail_type")
+        valid.append({"head": head.strip(), "head_type": head_type if head_type in ENTITY_TYPES else "Feature",
+                      "relation": relation, "tail": tail.strip(),
+                      "tail_type": tail_type if tail_type in ENTITY_TYPES else "Feature",
+                      "evidence": evidence.strip(), "source": page["slug"]})
+    return valid
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
+    """Nạp triple đã lưu và tìm các trang chưa xử lý để gọi extract_triples song song.
+    Ghi triple vào out/triples.jsonl và danh sách trang đã xử lý vào triples_done.json.
+    Thêm node/cạnh ngữ nghĩa vào g; tái dùng node Symbol nếu tên chuẩn hóa trùng nhau.
+    Trả về toàn bộ triple của các trang đầu vào. Có thể gọi API và ghi file.
+    """
     cached: dict[str, list] = {}
     if TRIPLE_FILE.exists():
         for line in TRIPLE_FILE.read_text().splitlines():
@@ -121,7 +179,7 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
         ids = []
         for name, typ in ((t["head"], t["head_type"]), (t["tail"], t["tail_type"])):
             key = canon(name)
-            node = symbols.get(key) or f"ent:{key}"     # reuse the API symbol node when names match
+            node = symbols.get(key) or f"ent:{key}"     # Tái dùng node API Symbol nếu tên chuẩn hóa khớp
             if node not in g:
                 g.add_node(node, type=typ, label=name)
             ids.append(node)
@@ -129,37 +187,104 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
     return triples
 
 
-# ------------------------------------------------------------------ (c) layer
+# --- (c) Lớp suy ra từ dữ liệu có sẵn
 def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
-    """Add computed edges:
-      * Entity -MENTIONED_IN-> Page for every llm-layer edge (both endpoints -> page:<source>),
-        once per (entity, page) pair.
-      * Page -RELATED-> Page (both directions) when two pages share >= min_shared Symbol/Entity
-        neighbours; attribute weight = number shared.
-    Use layer="derived".
+    """Thêm cạnh suy ra từ đồ thị hiện có, dùng layer="derived".
+    Từ mỗi cạnh LLM, nối cả hai thực thể đến trang nguồn bằng MENTIONED_IN;
+    chỉ tạo một cạnh cho mỗi cặp thực thể/trang.
+    Hai trang chung ít nhất min_shared hàng xóm Symbol/Entity có cạnh RELATED hai chiều,
+    weight là số hàng xóm chung. Sửa trực tiếp g; không gọi API.
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    if min_shared < 1:
+        raise ValueError("min_shared phải ít nhất bằng 1")
+    # Duyệt bản sao vì thêm cạnh ngay trong vòng duyệt sẽ làm đổi kích thước đồ thị.
+    for u, v, data in list(g.edges(data=True)):
+        if data.get("layer") != "llm":
+            continue
+        source = data.get("source", "")
+        page_node = f"page:{source}"
+        if page_node not in g or g.nodes[page_node].get("type") != "Page":
+            continue
+        for entity in {u, v}:
+            g.add_edge(entity, page_node, key="MENTIONED_IN", relation="MENTIONED_IN",
+                       layer="derived", source=source)
+
+    # Đảo chỉ mục: thực thể -> tập trang nhắc nó, từ metadata và triple LLM.
+    entity_pages: dict[str, set[str]] = defaultdict(set)
+    for u, v, data in g.edges(data=True):
+        if data.get("relation") == "MENTIONS":
+            page_node, entity = u, v
+        elif data.get("relation") == "MENTIONED_IN":
+            page_node, entity = v, u
+        else:
+            continue
+        if g.nodes[page_node].get("type") == "Page" and g.nodes[entity].get("type") in ["Symbol", *ENTITY_TYPES]:
+            entity_pages[entity].add(page_node)
+
+    # Mỗi thực thể chỉ đóng góp một lần cho một cặp trang, dù có nhiều cạnh bằng chứng.
+    shared = Counter(pair for pages in entity_pages.values() for pair in combinations(sorted(pages), 2))
+    for (left, right), weight in shared.items():
+        if weight >= min_shared:
+            for u, v in ((left, right), (right, left)):
+                g.add_edge(u, v, key="RELATED", relation="RELATED", layer="derived",
+                           weight=weight, source="derived")
 
 
-# --------------------------------------------------------- stretch: similar layer
+# --- Mở rộng: lớp thực thể tương tự
 def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int = 3) -> int:
-    """Stretch goal (not graded by tests): Entity -SIMILAR_TO-> Entity, both directions.
-
-    Two Symbol/Entity nodes of the SAME type are similar when they appear on overlapping sets of
-    pages: Jaccard(pages(a), pages(b)) >= min_jaccard, and each appears on >= min_pages pages.
-    pages(x) = sources of MENTIONS edges into x  ∪  targets of MENTIONED_IN edges out of x.
-    Edge attributes: relation="SIMILAR_TO", layer="similar", weight=round(jaccard, 2), source="similar".
-    Returns the number of similar pairs (each pair adds two edges).
-    Only runs with `python -m kb.graph_build --similar`, so the default graph stays unchanged.
+    """Nối hai Symbol/Entity cùng loại bằng SIMILAR_TO hai chiều.
+    Mỗi thực thể phải xuất hiện trên ít nhất min_pages trang; Jaccard hai tập trang >= min_jaccard.
+    Tập trang lấy từ cạnh MENTIONS đi vào và MENTIONED_IN đi ra.
+    Cạnh có layer="similar", source="similar", weight làm tròn Jaccard tới 2 số lẻ.
+    Trả về số cặp tương tự (mỗi cặp tạo 2 cạnh). Chỉ chạy khi bật --similar; không có test chấm phần này.
     """
-    # Part 5 — TODO: (stretch) Jaccard of the page sets of same-type concepts
-    raise NotImplementedError("TODO(Part 5): (stretch) Jaccard of the page sets of same-type concepts")
+    if not 0 <= min_jaccard <= 1:
+        raise ValueError("min_jaccard phải nằm trong [0, 1]")
+    if min_pages < 1:
+        raise ValueError("min_pages phải ít nhất bằng 1")
+
+    # Lấy tập trang riêng biệt, không đếm số cạnh hoặc số lần nhắc lại thực thể.
+    page_sets: dict[str, set[str]] = defaultdict(set)
+    for u, v, data in g.edges(data=True):
+        if data.get("relation") == "MENTIONS":
+            entity, page = v, u
+        elif data.get("relation") == "MENTIONED_IN":
+            entity, page = u, v
+        else:
+            continue
+        if g.nodes[page].get("type") == "Page" and g.nodes[entity].get("type") in ["Symbol", *ENTITY_TYPES]:
+            page_sets[entity].add(page)
+
+    by_type: dict[str, list[str]] = defaultdict(list)
+    for entity, pages in page_sets.items():
+        if len(pages) >= min_pages:
+            by_type[g.nodes[entity]["type"]].append(entity)
+
+    # Làm mới riêng lớp similar để gọi lại với ngưỡng khác không để sót cạnh cũ.
+    stale = [(u, v, key) for u, v, key, data in g.edges(keys=True, data=True)
+             if data.get("layer") == "similar" and data.get("relation") == "SIMILAR_TO"]
+    g.remove_edges_from(stale)
+    pairs = 0
+    for entities in by_type.values():
+        for left, right in combinations(sorted(entities), 2):
+            a, b = page_sets[left], page_sets[right]
+            similarity = len(a & b) / len(a | b)
+            if similarity >= min_jaccard:
+                pairs += 1
+                for u, v in ((left, right), (right, left)):
+                    g.add_edge(u, v, key="SIMILAR_TO", relation="SIMILAR_TO",
+                               layer="similar", weight=round(similarity, 2), source="similar")
+    return pairs
 
 
-# ------------------------------------------------------------------- build
+# --- Dựng và lưu đồ thị
 def build(use_llm: bool = True, limit: int | None = None,
           similar: bool = False) -> tuple[nx.MultiDiGraph, dict]:
+    """Dựng MultiDiGraph theo thứ tự deterministic -> LLM nếu bật -> derived -> similar nếu bật.
+    Đọc tối đa limit trang khi chạy thử; lưu đồ thị và trả về (g, stats).
+    Chỉ ghi chi phí index graph khi dùng LLM trên toàn bộ corpus. Nếu mọi triple đã có trên đĩa,
+    giữ chi phí trích trước đó. Chạy limit vẫn ghi đè file đồ thị bằng bản giới hạn.
+    """
     pages = load_pages()[:limit] if limit else load_pages()
     g = nx.MultiDiGraph()
     llm.reset_usage()
@@ -178,8 +303,8 @@ def build(use_llm: bool = True, limit: int | None = None,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
     if use_llm and not limit:
         from .compile_wiki import _save_index_cost
-        if not u.calls:                     # every triple came from out/triples.jsonl: keep the cost that
-            prev = _load_index_costs().get("graph", {})          # was paid when they were extracted
+        if not u.calls:                     # Nếu dùng toàn bộ triple đã lưu, giữ chi phí
+            prev = _load_index_costs().get("graph", {})          # đã ghi ở lần trích triple trước đó
             stats.update({k: prev[k] for k in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd")
                           if k in prev})
         _save_index_cost("graph", stats)
@@ -190,16 +315,22 @@ def build(use_llm: bool = True, limit: int | None = None,
 
 
 def _load_index_costs() -> dict:
+    """Đọc thống kê chi phí từ out/index_costs.json; chưa có file thì trả về dict rỗng.
+    """
     path = config.OUT / "index_costs.json"
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-# node-link JSON names the edge endpoints "source"/"target" by default, which would overwrite the
-# edge attribute source=<page slug> on save and drop it on load. Store the endpoints under other keys.
+# JSON node-link mặc định dùng source/target cho đầu mút cạnh, dễ đè source là slug nguồn.
+# Đổi đầu mút sang from/to để giữ nguyên nguồn của quan hệ khi lưu và đọc lại.
 _ENDPOINTS = {"source": "from", "target": "to"}
 
 
 def save(g: nx.MultiDiGraph) -> None:
+    """Lưu g thành out/graph.json và out/graph.graphml.
+    Trong JSON, đầu mút cạnh dùng from/to để không đè thuộc tính source là trang nguồn.
+    Với GraphML, chuyển thuộc tính thành chuỗi để xuất sang phần mềm xem đồ thị.
+    """
     data = nx.node_link_data(g, edges="edges", **_ENDPOINTS)
     (config.OUT / "graph.json").write_text(json.dumps(data, ensure_ascii=False))
     flat = nx.MultiDiGraph()
@@ -211,6 +342,9 @@ def save(g: nx.MultiDiGraph) -> None:
 
 
 def load() -> nx.MultiDiGraph:
+    """Đọc out/graph.json thành đồ thị có hướng, cho phép nhiều cạnh giữa hai node.
+    Báo lỗi nếu chưa có file hoặc file dùng định dạng cũ làm mất trang nguồn của cạnh.
+    """
     path = config.OUT / "graph.json"
     if not path.exists():
         raise SystemExit("out/graph.json missing: run `python -m kb.graph_build` first")

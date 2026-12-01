@@ -1,25 +1,8 @@
-"""Part 1 — Crawl the Graph Nexus documentation site into markdown (provided).
-
-    python -m kb.crawl                 # whole site, ~110 pages, ~1 min
-    python -m kb.crawl --max-pages 10  # quick smoke test
-
-Each page becomes data/raw/<slug>.md with a YAML-like header that later parts use:
-
-    ---
-    url: https://.../graph-nexus/basics/loading-data.html
-    title: Loading Data
-    section: basics                 # first folder under graph-nexus/ (or examples/site)
-    prev: graph-nexus-basics-layout-basics
-    next: graph-nexus-basics-map-mode
-    links: graph-nexus-api, graph-nexus-basics-layout-basics
-    symbols: Chart.expand, Chart.load, Chart.merge, GraphNexus.create
-    ---
-    # Loading Data
-    ...
-
-`symbols` are the API anchors the page links to (`api.html#Chart_expand` -> `Chart.expand`).
-They are free, deterministic entity mentions: Part 5 turns them into graph edges.
-"""
+"""Part 1 — Tải HTML của site và lưu tài liệu Markdown có metadata (code cho sẵn).
+Corpus đã có trong data/raw nên thông thường chỉ cần load_pages, không phải crawl lại.
+Mỗi trang có url, title, section, prev/next, links, symbols, markdown và slug khi đọc file.
+links hỗ trợ agent/graph; symbols là tên API lấy từ anchor để tạo cạnh không cần LLM.
+Chạy thử crawl: python -m kb.crawl --max-pages 10 (có tải mạng và ghi file corpus)."""
 from __future__ import annotations
 
 import argparse
@@ -28,6 +11,7 @@ import time
 import urllib.request
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from . import config
@@ -36,42 +20,49 @@ USER_AGENT = "AICB-Lab17-crawler/1.0 (course exercise; polite, low rate)"
 
 
 def slug_for(url: str) -> str:
-    """https://.../graph-nexus/basics/loading-data.html -> graph-nexus-basics-loading-data"""
+    """Đổi URL thành mã trang (slug) dùng làm tên file/id.
+    Bỏ tiền tố đường dẫn của site, đuôi .html hoặc /index.html; chuyển chữ thường,
+    thay nhóm ký tự đặc biệt bằng dấu -. Nếu kết quả rỗng thì dùng index."""
     path = urlparse(url).path.replace("/graph-nexus-docs/", "", 1)
     path = re.sub(r"(/index)?\.html$", "", path).strip("/")
     return re.sub(r"[^a-z0-9]+", "-", path.lower()).strip("-") or "index"
 
 
 def anchor_to_symbol(anchor: str) -> str:
-    """'Chart_expand_options' -> 'Chart.expand.options' (API index anchors)."""
+    """Đổi anchor API thành tên có dấu chấm: Chart_expand_options -> Chart.expand.options."""
     return anchor.replace("_", ".")
 
 
 class _MarkdownExtractor(HTMLParser):
-    """Turn the <main> element of a docs page into markdown.
-
-    Keeps what retrieval needs: headings, paragraphs, lists, tables and code blocks.
-    Drops navigation chrome, heading anchors ('#') and images.
-    """
+    """Bộ đọc HTML dùng trạng thái để chuyển phần main sang Markdown.
+    Giữ heading, đoạn văn, danh sách, bảng và code; thu liên kết cùng prev/next.
+    Bỏ nội dung script/style/nav và không xuất hình ảnh."""
 
     BLOCK = {"p", "div", "section", "ul", "ol", "table", "tr", "br", "figure", "dl", "dt", "dd"}
 
     def __init__(self, page_url: str):
+        """Khởi tạo trạng thái phân tích cho page_url.
+        out chứa mảnh Markdown; in_main/in_pre đánh dấu vùng đang đọc; skip là độ sâu vùng bỏ qua.
+        links giữ URL tuyệt đối; prev và next giữ liên kết chuyển trang."""
         super().__init__(convert_charrefs=True)
         self.page_url = page_url
         self.out: list[str] = []
         self.in_main = False
         self.in_pre = False
-        self.skip = 0                # depth inside page-nav / script / style
-        self.links: list[str] = []   # absolute URLs found in <main>
+        self.skip = 0                # Độ sâu các vùng điều hướng/script/style cần bỏ qua
+        self.links: list[str] = []   # Các URL tuyệt đối thu được trong phần main
         self.prev = self.next = ""
 
-    # -- helpers
+    # --- Hàm hỗ trợ
     def _emit(self, text: str) -> None:
+        """Thêm text vào bộ đệm chỉ khi đang ở main và không trong vùng bị bỏ qua."""
         if self.in_main and not self.skip:
             self.out.append(text)
 
     def handle_starttag(self, tag, attrs):
+        """HTMLParser gọi khi gặp thẻ mở.
+        Cập nhật trạng thái main/code/vùng bỏ qua, thu URL liên kết, rồi thêm dấu Markdown
+        tương ứng cho heading, danh sách, ô bảng, code hoặc ngắt dòng."""
         a = dict(attrs)
         if tag == "main":
             self.in_main = True
@@ -105,6 +96,8 @@ class _MarkdownExtractor(HTMLParser):
             self._emit("\n\n" if tag in ("p", "table", "ul", "ol") else "\n")
 
     def handle_endtag(self, tag):
+        """HTMLParser gọi khi gặp thẻ đóng.
+        Thoát vùng main hoặc vùng bỏ qua; đóng khối code/code nội dòng và kết thúc heading."""
         if not self.in_main:
             return
         if tag in ("script", "style", "nav"):
@@ -124,6 +117,8 @@ class _MarkdownExtractor(HTMLParser):
             self._emit("\n")
 
     def handle_data(self, data):
+        """Xử lý nội dung chữ trong HTML: bỏ phần ngoài main hoặc đang skip.
+        Trong khối code giữ nguyên khoảng trắng; ngoài code gộp các khoảng trắng thành một dấu cách."""
         if not self.in_main or self.skip:
             return
         if self.in_pre:
@@ -132,6 +127,8 @@ class _MarkdownExtractor(HTMLParser):
             self._emit(re.sub(r"\s+", " ", data))
 
     def markdown(self) -> str:
+        """Ghép bộ đệm, xóa khoảng trắng cuối dòng và thu gọn nhiều dòng trống.
+        Giải mã thực thể HTML rồi trả về Markdown kết thúc bằng một ký tự xuống dòng."""
         text = "".join(self.out)
         text = re.sub(r"[ \t]+\n", "\n", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
@@ -139,8 +136,10 @@ class _MarkdownExtractor(HTMLParser):
 
 
 def html_to_page(url: str, html: str) -> dict:
-    """Parse one HTML page into {url, title, section, prev, next, links, symbols, markdown}."""
-    # Heading anchors are <a class="heading-anchor">#</a>; strip them up front (simplest, robust).
+    """Chuyển HTML của một URL thành dict chứa nội dung và metadata.
+    Bỏ anchor heading, lấy title/section, thu prev/next, links nội bộ và symbols từ anchor API.
+    markdown dùng cho retrieval; all_links phục vụ hàng đợi crawl và không ghi vào header."""
+    # Bỏ liên kết dấu # của heading trước khi phân tích để không lẫn vào nội dung.
     html = re.sub(r'<a class="heading-anchor"[^>]*>.*?</a>', "", html, flags=re.S)
     parser = _MarkdownExtractor(url)
     parser.feed(html)
@@ -150,7 +149,7 @@ def html_to_page(url: str, html: str) -> dict:
     rel = urlparse(url).path.replace("/graph-nexus-docs/", "", 1).split("/")
     section = rel[1] if rel[0] == "graph-nexus" and len(rel) > 2 else rel[0]
     if section == "timeline" and len(rel) > 3:
-        section = f"timeline-{rel[2]}"          # timeline-js / timeline-react
+        section = f"timeline-{rel[2]}"          # Phân biệt section timeline-js và timeline-react
 
     doc_links, symbols = [], []
     for href in parser.links:
@@ -171,13 +170,16 @@ def html_to_page(url: str, html: str) -> dict:
 
 
 def render(page: dict) -> str:
+    """Chuyển dict trang thành chuỗi Markdown có header metadata giữa hai dòng ---.
+    Các trường links/symbols được nối bằng dấu phẩy; phần thân giữ page[markdown]."""
     head = ["---"] + [f"{k}: {page[k] if isinstance(page[k], str) else ', '.join(page[k])}"
                       for k in ("url", "title", "section", "prev", "next", "links", "symbols")] + ["---"]
     return "\n".join(head) + "\n" + page["markdown"]
 
 
 def read_page(path) -> dict:
-    """Inverse of render(): parse a data/raw/*.md file back into a dict."""
+    """Đọc file data/raw/*.md UTF-8 và tách header khỏi phần thân.
+    Trả về dict metadata; links/symbols thành list, markdown là phần thân, slug lấy từ tên đường dẫn."""
     text = open(path, encoding="utf-8").read()
     _, header, body = text.split("---\n", 2)
     meta = {}
@@ -186,17 +188,22 @@ def read_page(path) -> dict:
         meta[key.strip()] = value.strip()
     for key in ("links", "symbols"):
         meta[key] = [v for v in meta.get(key, "").split(", ") if v]
-    meta["slug"] = str(path).rsplit("/", 1)[-1][:-3]
+    meta["slug"] = Path(path).stem
     meta["markdown"] = body
     return meta
 
 
 def load_pages() -> list[dict]:
-    """All crawled pages, sorted by slug. Every later part starts here."""
+    """Đọc toàn bộ file .md trong data/raw theo thứ tự tên file.
+    Trả về danh sách dict trang; đây là đầu vào dùng chung cho các phần của lab."""
     return [read_page(p) for p in sorted(config.RAW_DIR.glob("*.md"))]
 
 
 def crawl(start: str, max_pages: int, delay: float) -> int:
+    """Thu thập trang theo hàng đợi liên kết, tối đa max_pages trang hợp lệ.
+    Chỉ tải URL .html trong SITE_ROOT, bỏ URL đã thăm và trang quá ngắn; lỗi tải thì bỏ qua.
+    Ghi từng trang thành data/raw/<slug>.md, thêm liên kết mới, nghỉ delay giây giữa các trang lưu.
+    Trả về số trang đã lưu; có dùng mạng và ghi đè file cùng slug."""
     seen, queue, saved = set(), [start], 0
     while queue and saved < max_pages:
         url = queue.pop(0).split("#")[0]
@@ -222,6 +229,8 @@ def crawl(start: str, max_pages: int, delay: float) -> int:
 
 
 def main() -> None:
+    """Đọc các tùy chọn --start, --max-pages, --delay từ dòng lệnh.
+    Gọi crawl và in số trang cùng thư mục đã lưu."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--start", default=config.SITE_START)
     ap.add_argument("--max-pages", type=int, default=200)

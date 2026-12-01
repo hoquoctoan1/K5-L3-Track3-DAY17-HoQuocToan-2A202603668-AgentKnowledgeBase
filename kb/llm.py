@@ -1,15 +1,8 @@
-"""Provider-agnostic LLM client with a content-hash cache and token accounting.
-
-Every system in the benchmark calls `chat()`, so the comparison is fair: same
-client, same model, same max_tokens. Only the *context* changes.
-
-Providers (LLM_PROVIDER in .env):
-  anthropic  - Anthropic Messages API (ANTHROPIC_API_KEY, optional ANTHROPIC_BASE_URL)
-  bedrock    - AWS Bedrock Converse (AWS_BEARER_TOKEN_BEDROCK or normal AWS creds, AWS_REGION)
-  openai     - any OpenAI-compatible endpoint (OPENAI_API_KEY, optional OPENAI_BASE_URL)
-  claude-cli - local `claude -p` (instructor dry runs; slow, no exact token counts)
-  codex-cli  - local `codex exec` (instructor dry runs; slow, no exact token counts)
-  stub       - deterministic fake used by tests/test_offline.py
+"""Lớp gọi LLM dùng chung cho các hệ thống trong lab.
+Chọn provider qua LLM_PROVIDER; chọn model qua tầng strong hoặc fast.
+Hỗ trợ Anthropic, Bedrock, OpenAI, các CLI cục bộ và stub giả cho test offline.
+chat quản lý cache theo nội dung, thử lại khi lỗi và thống kê token/thời gian.
+imap/pmap chạy song song và gộp usage từ luồng con. Cache giúp tránh gọi API lặp lại.
 """
 from __future__ import annotations
 
@@ -33,10 +26,10 @@ _cache: dict[str, dict] | None = None
 
 @dataclass
 class Usage:
-    """Running token/latency totals. Reset per question by the benchmark.
-
-    `seconds` is time spent inside LLM calls. Cache hits add the latency recorded when
-    the answer was first generated, so a re-run reports the same latency it would have had.
+    """Bộ đếm lời gọi, token, cache hit và thời gian LLM; tách token theo strong/fast.
+    seconds là thời gian trong các lời gọi LLM, không phải luôn là thời gian đồng hồ toàn chương trình.
+    Cache hit vẫn cộng token và thời gian gốc để các lần benchmark có thể so sánh.
+    Chi phí tính từ các bộ đếm này là chi phí ước lượng, không phải hóa đơn API của lần chạy lại.
     """
     calls: int = 0
     input_tokens: int = 0
@@ -46,6 +39,9 @@ class Usage:
     by_tier: dict = field(default_factory=lambda: {"strong": [0, 0], "fast": [0, 0]})
 
     def cost_usd(self) -> float:
+        """Ước lượng USD từ token vào/ra của từng tầng model và bảng config.PRICE.
+        Giá được tính theo một triệu token; cộng chi phí strong và fast rồi trả về số thực.
+        """
         total = 0.0
         for tier, (tin, tout) in self.by_tier.items():
             pin, pout = config.PRICE[tier]
@@ -57,20 +53,27 @@ _local = threading.local()
 
 
 def usage() -> Usage:
-    """Totals for the current thread (the benchmark runs one question per thread)."""
+    """Lấy bộ đếm Usage riêng của luồng hiện tại; tạo mới nếu chưa có.
+    threading.local giúp các công việc song song không ghi chung một bộ đếm.
+    """
     if not hasattr(_local, "usage"):
         _local.usage = Usage()
     return _local.usage
 
 
 def reset_usage() -> Usage:
-    """Return the current thread's totals and start a fresh counter."""
+    """Trả về bộ đếm hiện tại và thay bằng bộ đếm mới cho luồng đang chạy.
+    Dùng để tách chi phí trả lời khỏi chi phí judge hoặc đo một giai đoạn riêng.
+    """
     old = usage()
     _local.usage = Usage()
     return old
 
 
 def _merge(into: Usage, other: Usage) -> None:
+    """Cộng các chỉ số của other vào into, gồm token từng tầng model.
+    Sửa trực tiếp into; hàm không tự khóa, nơi gọi cần đồng bộ khi chạy song song.
+    """
     into.calls += other.calls
     into.cached_calls += other.cached_calls
     into.input_tokens += other.input_tokens
@@ -82,14 +85,19 @@ def _merge(into: Usage, other: Usage) -> None:
 
 
 def imap(fn: Callable, items: list, workers: int | None = None) -> Iterator:
-    """Parallel map for LLM-bound work, yielding results in input order as they become ready
-    (so callers can write each result to disk immediately). Token usage of the workers is
-    added to the caller's counter."""
+    """Chạy fn trên items bằng nhiều luồng, thích hợp khi phần lớn thời gian chờ API.
+    Trả kết quả lần lượt theo thứ tự đầu vào; phần tử sau có thể phải chờ phần tử trước.
+    Usage của các luồng con được cộng vào bộ đếm của luồng gọi.
+    workers=None thì dùng config.WORKERS; lỗi trong công việc được truyền ra nơi lấy kết quả.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     parent = usage()
 
     def run(item):
+        """Chạy fn cho một phần tử trong luồng con với bộ đếm usage riêng.
+        Khối finally luôn gộp thống kê vào luồng gọi dưới khóa, kể cả khi fn phát sinh lỗi.
+        """
         reset_usage()
         try:
             return fn(item)
@@ -103,16 +111,24 @@ def imap(fn: Callable, items: list, workers: int | None = None) -> Iterator:
 
 
 def pmap(fn: Callable, items: list, workers: int | None = None) -> list:
+    """Giống imap nhưng thu toàn bộ kết quả thành list trước khi trả về.
+    Giữ thứ tự đầu vào và gộp usage của các luồng con vào luồng gọi.
+    """
     return list(imap(fn, items, workers))
 
 
 def approx_tokens(text: str) -> int:
-    """~4 chars per token for English docs. Good enough for relative comparisons."""
+    """Ước lượng token bằng số ký tự chia 4, tối thiểu 1.
+    Phù hợp so sánh tương đối với văn bản tiếng Anh; không phải tokenizer chính xác của model.
+    """
     return max(1, len(text) // 4)
 
 
-# --------------------------------------------------------------------------- cache
+# --- Bộ nhớ đệm phản hồi
 def _load_cache() -> dict[str, dict]:
+    """Đọc file cache JSONL vào dict trong bộ nhớ ở lần gọi đầu tiên.
+    Bỏ qua dòng JSON hỏng hoặc thiếu key; những lần sau tái dùng dict đã nạp.
+    """
     global _cache
     if _cache is None:
         _cache = {}
@@ -127,21 +143,28 @@ def _load_cache() -> dict[str, dict]:
 
 
 def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
+    """Băm model, system, prompt và max_tokens thành khóa cache MD5.
+    Các đầu vào này phải giống nhau mới dùng lại cùng phản hồi; nơi gọi gắn provider vào model.
+    """
     raw = json.dumps([model, system, prompt, max_tokens], ensure_ascii=False)
     return hashlib.md5(raw.encode()).hexdigest()
 
 
-# ------------------------------------------------------------------------ providers
+# --- Các cách gọi nhà cung cấp model
 THINKING_FLOOR = int(os.getenv("LLM_MIN_MAX_TOKENS", "2048"))
 
 
 def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    """Gửi yêu cầu HTTP tới Anthropic Messages API bằng key từ biến môi trường.
+    Áp dụng ngưỡng THINKING_FLOOR cho giới hạn token yêu cầu, lấy các khối text.
+    Trả về (văn bản, token đầu vào, token đầu ra) theo thống kê provider.
+    """
     base = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
-    # No temperature/top_p: Claude 5.x models reject non-default sampling parameters (HTTP 400),
-    # so repeated runs are not guaranteed to be identical. The response cache keeps reruns stable.
-    # Sonnet/Haiku 5.5 think by default and thinking tokens count against max_tokens, so a small
-    # cap (judge calls use 200-300) can cut the answer off. The floor applies to the request only;
-    # the cache key keeps the caller's value, so cached answers stay valid.
+    # Không truyền temperature/top_p; theo cấu hình provider này, tham số tùy chỉnh có thể bị từ chối.
+    # Đầu ra các lần gọi mới có thể khác nhau; cache giữ phản hồi dùng lại ổn định.
+    # Token suy luận có thể nằm trong giới hạn đầu ra, nên max_tokens quá nhỏ
+    # có thể cắt mất câu trả lời. Chỉ tăng giới hạn khi gửi request;
+    # khóa cache vẫn dùng max_tokens ban đầu từ nơi gọi.
     body = {"model": model, "max_tokens": max(max_tokens, THINKING_FLOOR),
             "system": system, "messages": [{"role": "user", "content": prompt}]}
     req = urllib.request.Request(
@@ -155,10 +178,14 @@ def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
 
 
 def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
-    import boto3  # optional dependency, only needed for this provider
+    """Gọi Bedrock Converse qua boto3 với model, system và prompt.
+    Lấy vùng AWS từ môi trường, áp dụng THINKING_FLOOR cho token đầu ra.
+    Trả về (văn bản, token đầu vào, token đầu ra); cần cấu hình AWS phù hợp.
+    """
+    import boto3  # Thư viện tùy chọn, chỉ cần cho Bedrock
 
-    # Claude 5.5 models on Bedrock are served through the Mantle Messages endpoint with "anthropic."
-    # model IDs; older models work through Converse as below. No temperature, as in _anthropic.
+    # Lưu ý khả năng tương thích: một số model Bedrock dùng endpoint Messages/Mantle;
+    # đoạn code này dùng Converse, không truyền temperature như _anthropic.
     client = boto3.client("bedrock-runtime", region_name=os.getenv("AWS_REGION", "us-east-1"))
     resp = client.converse(
         modelId=model, system=[{"text": system}],
@@ -169,22 +196,34 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 
 
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    """Gọi Chat Completions qua SDK OpenAI; OPENAI_BASE_URL có thể đổi endpoint.
+    SDK đọc OPENAI_API_KEY từ môi trường. Gửi system và prompt, giới hạn bằng max_completion_tokens.
+    Trả về nội dung lựa chọn đầu tiên cùng token vào/ra do API báo.
+    """
     from openai import OpenAI
 
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    # Cho phép tắt suy luận khi ưu tiên tiết kiệm token với model hỗ trợ.
+    extra = {}
+    if os.getenv("OPENAI_REASONING_EFFORT"):
+        extra["reasoning_effort"] = os.environ["OPENAI_REASONING_EFFORT"]
     resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
+        # Dùng max_completion_tokens cho giới hạn đầu ra, không đặt temperature tùy chỉnh.
         model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}], **extra)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
 
 def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
-    # The CLI has no temperature/max_tokens flags; token counts are approximated.
-    # --system-prompt replaces Claude Code's coding-agent prompt: without it the model, given no
-    # context (closed_book), answers with grep tool calls over the lab folder instead of text.
-    # Running in the temp dir keeps the lab's own files and instructions out of the session.
+    # Lệnh CLI này không truyền temperature/max_tokens; số token chỉ là ước lượng.
+    # --system-prompt thay chỉ dẫn mặc định của agent lập trình; nếu thiếu, model có thể
+    # tìm trong thư mục lab thay vì trả lời ở chế độ closed_book không có tài liệu.
+    # Chạy trong thư mục tạm để tách phiên CLI khỏi file và hướng dẫn của lab.
+    """Gọi chương trình claude trong thư mục tạm, tắt công cụ và đặt system prompt.
+    Tránh để model đọc corpus khi đánh giá closed_book. CLI lỗi thì ném RuntimeError.
+    Trả về văn bản và token ước lượng; tham số max_tokens không được truyền cho CLI.
+    """
     import tempfile
 
     out = subprocess.run(
@@ -198,6 +237,10 @@ def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[
 
 
 def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    """Gọi codex exec trong thư mục tạm, yêu cầu trả lời không dùng công cụ.
+    Gộp system/prompt thành đầu vào, đọc câu trả lời cuối từ file tạm.
+    CLI lỗi thì ném RuntimeError; trả về văn bản và token ước lượng. max_tokens không được áp dụng.
+    """
     import tempfile
 
     full = f"Follow these instructions exactly and do not use any tools.\n<system>\n{system}\n</system>\n\n{prompt}"
@@ -212,11 +255,14 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
     return text, approx_tokens(full), approx_tokens(text)
 
 
-# Tests replace this with a function (system, prompt) -> str.
+# Test thay STUB bằng hàm (system, prompt) -> chuỗi để không gọi mạng.
 STUB: Callable[[str, str], str] = lambda system, prompt: "STUB"
 
 
 def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    """Gọi hàm STUB giả do test có thể thay thế, không truy cập mạng.
+    Trả về văn bản cùng token ước lượng để test dùng cùng giao diện như provider thật.
+    """
     text = STUB(system, prompt)
     return text, approx_tokens(system + prompt), approx_tokens(text)
 
@@ -225,10 +271,15 @@ _PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
               "claude-cli": _claude_cli, "codex-cli": _codex_cli, "stub": _stub}
 
 
-# ---------------------------------------------------------------------------- API
+# --- Giao diện gọi dùng chung
 def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = "strong",
          max_tokens: int = 1024, use_cache: bool = True) -> str:
-    """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
+    """Cổng gọi LLM dùng chung: chọn provider và model strong/fast theo cấu hình.
+    Tạo khóa và ưu tiên cache nếu bật (trừ stub); cache hit vẫn cộng thống kê gốc.
+    Nếu cần gọi provider thì thử tối đa 4 lần, chờ tăng dần giữa các lần lỗi.
+    Cộng usage, lưu phản hồi thành một dòng JSONL dưới khóa đồng bộ rồi trả về văn bản.
+    use_cache=False hoặc LLM_NO_CACHE=1 bỏ đọc cache; phản hồi mới vẫn được ghi cache.
+    """
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
     key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
@@ -243,7 +294,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         u.output_tokens += row["out"]
         u.by_tier[tier][0] += row["in"]
         u.by_tier[tier][1] += row["out"]
-        u.seconds += row.get("sec", 0.0)   # replay the original latency so cached runs stay comparable
+        u.seconds += row.get("sec", 0.0)   # Cộng thời gian gốc để kết quả từ cache vẫn so sánh được
         return row["text"]
 
     fn = _PROVIDERS[provider]
@@ -252,7 +303,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
-        except Exception as exc:  # retry transient errors with backoff
+        except Exception as exc:  # Thử lại khi lỗi, tăng dần thời gian chờ
             if attempt == 3 or provider == "stub":
                 raise
             wait = 2 ** attempt * 3
@@ -275,7 +326,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 
 
 def parse_json(text: str, default=None):
-    """Extract the first JSON object/array from an LLM reply (models love prose and fences)."""
+    """Cố lấy đối tượng hoặc mảng JSON đầu tiên trong câu trả lời có thể kèm lời dẫn/khối code.
+    Bỏ dấu ```; cắt từ dấu mở đầu tiên tới dấu đóng cuối tương ứng rồi dùng json.loads.
+    Nếu không tìm thấy hoặc đọc lỗi thì trả về default. Đây là cách tách đơn giản, không phải bộ sửa JSON.
+    """
     text = re.sub(r"```(?:json)?", "", text)
     starts = [i for i in (text.find("["), text.find("{")) if i != -1]
     if not starts:

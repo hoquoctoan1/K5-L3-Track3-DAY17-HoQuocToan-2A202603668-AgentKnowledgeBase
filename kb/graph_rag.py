@@ -1,89 +1,159 @@
-"""Part 6 — GraphRAG: answer by walking the knowledge graph, not by ranking chunks.
-
-    seeds     entities/symbols named in the question  +  pages BM25 likes best
-    expand    breadth-first walk up to `hops`, skipping structural edges and hub nodes
-    textualize  typed facts  "head -[REL]-> tail  (source; evidence)"  + best chunk per reached page
-
-Global/community summaries (Edge et al., 2024) are a stretch goal; this is the *local* variant.
-
-    python -m kb.graph_rag "Can I use the 3D view together with map mode?"
-    python -m kb.graph_rag --related "map mode"
+"""Part 6 — GraphRAG cục bộ: tìm và đi theo quan hệ trong đồ thị để lấy ngữ cảnh.
+seeds chọn node bắt đầu; expand duyệt hàng xóm; textualize đổi quan hệ thành văn bản.
+Hub là node nối quá nhiều cạnh; hạn chế đi xuyên hub để tránh ngữ cảnh lan quá rộng.
+hybrid bổ sung kết quả tìm kiếm chunk vào ngữ cảnh lấy từ đồ thị.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
-from collections import deque
+from collections import Counter, deque
 from functools import lru_cache
 
 from . import llm
 from .flat_rag import generate
-from .graph_build import canon, load
+from .graph_build import ENTITY_TYPES, canon, load
 from .retriever import get_retriever, tokenize
 
-SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connect everything to everything
-HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
+SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # Bỏ cạnh cấu trúc để tránh lan sang quá nhiều node không liên quan
+HUB_DEGREE = 40                                        # Không đi tiếp qua node quá ngưỡng bậc này, trừ seed
 MAX_FACTS = 40
 MAX_PAGES = 6
 
 
 @lru_cache(maxsize=1)
 def graph():
+    """Đọc đồ thị đã build từ đĩa; lru_cache giữ một bản trong bộ nhớ để tái dùng.
+    """
     return load()
 
 
 def _label(g, n: str) -> str:
+    """Lấy nhãn dễ đọc của node n trong g; nếu chưa có label thì dùng chính id n.
+    """
     return g.nodes[n].get("label", n)
 
 
-# --------------------------------------------------------------------------- seeds
+# --- Chọn node khởi đầu
 def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
-    """Return seed node ids for the question, most specific first, no duplicates:
-      1. every Symbol / Entity node whose canonical label occurs in the question
-         (match whole words; for single-word labels require length >= 4 to avoid noise),
-      2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
+    """Tìm node khởi đầu (seed) cho câu hỏi, ưu tiên tên cụ thể và bỏ trùng.
+    Khớp nhãn chuẩn hóa của Symbol/Entity theo ranh giới từ; nhãn một từ cần dài >= 4 ký tự.
+    Ưu tiên nhãn dài trước rồi bổ sung page:<slug> từ top k_pages chunk BM25.
+    Nếu chưa truyền g thì dùng đồ thị được cache.
     """
-    g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    g = graph() if g is None else g
+    query = canon(question)
+    matched = []
+    for node, data in g.nodes(data=True):
+        if data.get("type") not in ["Symbol", *ENTITY_TYPES]:
+            continue
+        label = canon(data.get("label", ""))
+        if not label or (len(label.split()) == 1 and len(label) < 4):
+            continue
+        if re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", query):
+            matched.append((node, label))
+    out = [node for node, label in sorted(matched, key=lambda pair: (-len(pair[1]), pair[0]))]
+    if k_pages > 0:
+        out.extend(f"page:{hit['slug']}" for hit in get_retriever().search(question, k_pages)
+                   if f"page:{hit['slug']}" in g)
+    return list(dict.fromkeys(out))
 
 
-# --------------------------------------------------------------------------- expand
+# --- Mở rộng đồ thị
 def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
-    """Breadth-first walk from the seeds over edges in BOTH directions (g.out_edges and
-    g.in_edges), up to `hops` steps. Ignore edges whose relation is in SKIP_RELATIONS.
-    A node with total degree > HUB_DEGREE may be reached but is not expanded further
-    (seeds are always expanded). Returns (visited nodes, list of traversed edges as
-    (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    """Duyệt rộng (BFS) từ start tối đa hops bước, qua cả cạnh vào lẫn cạnh ra.
+    Bỏ quan hệ trong SKIP_RELATIONS. Có thể tới hub có bậc > HUB_DEGREE nhưng
+    không tiếp tục đi xuyên qua hub; seed là ngoại lệ luôn được mở rộng.
+    Trả về (tập node đã tới, danh sách cạnh (u,v,data) đã đi qua không trùng).
+    """
+    if hops < 0:
+        raise ValueError("hops không được âm")
+    initial = list(dict.fromkeys(node for node in start if node in g))
+    seed_set = set(initial)
+    visited = set(initial)
+    queue = deque((node, 0) for node in initial)
+    edges = []
+    seen_edges = set()
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= hops or (node not in seed_set and g.degree(node) > HUB_DEGREE):
+            continue
+        adjacent = list(g.out_edges(node, keys=True, data=True)) + list(g.in_edges(node, keys=True, data=True))
+        for u, v, key, data in adjacent:
+            if data.get("relation") in SKIP_RELATIONS:
+                continue
+            # Khóa cạnh phân biệt các quan hệ song song; cạnh vào/ra không được đếm hai lần.
+            identity = (u, v, key)
+            if identity not in seen_edges:
+                seen_edges.add(identity)
+                edges.append((u, v, data))
+            neighbor = v if u == node else u
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append((neighbor, depth + 1))
+    return visited, edges
 
 
-# --------------------------------------------------------------------------- textualize
+# --- Đổi quan hệ thành văn bản
 def _edge_score(d: dict, question_tokens: set[str], g, u, v) -> float:
-    """Prefer semantic (llm) edges and edges whose endpoints share words with the question."""
+    """Chấm độ ưu tiên cho cạnh: lớp llm được điểm nền cao nhất, rồi derived, rồi lớp khác.
+    Cộng thêm số token trong nhãn hai đầu mút trùng token câu hỏi; trả về điểm để xếp hạng fact.
+    """
     words = set(tokenize(_label(g, u) + " " + _label(g, v)))
     return {"llm": 3.0, "derived": 1.0}.get(d.get("layer"), 0.5) + len(words & question_tokens)
 
 
 def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[str, list[str]]:
-    """Turn the subgraph into LLM context. Returns (context text, page slugs used).
-
-    * Facts: keep llm-layer and RELATED/LINKS_TO/MENTIONS edges, rank them with _edge_score,
-      keep the top MAX_FACTS, one line each:
-          Chart.layout -[REQUIRES]-> chart.load   [graph-nexus-api-chart-layout] "evidence..."
-      (llm edges carry an evidence quote; other edges just the source slug).
-    * Passages: for the reached pages (page:<slug> nodes), rank them by how many kept facts
-      cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
-      Format passages as "[slug] text" so generate() can cite them.
+    """Chuyển đồ thị con thành (chuỗi ngữ cảnh, danh sách slug nguồn).
+    Giữ cạnh lớp llm và quan hệ RELATED/LINKS_TO/MENTIONS; xếp theo _edge_score,
+    lấy tối đa MAX_FACTS. Mỗi dòng fact ghi head -[relation]-> tail, nguồn và evidence nếu có.
+    Xếp các trang đã tới theo số fact được giữ trích dẫn chúng; lấy tối đa MAX_PAGES.
+    Với mỗi trang, thêm chunk BM25 phù hợp nhất thuộc chính trang đó, định dạng [slug] text.
+    pages gồm nguồn của fact và đoạn văn thực sự đưa vào ngữ cảnh để đo recall.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    retriever = get_retriever()
+    scores = retriever.bm25.scores(tokenize(question))
+    # Chọn đoạn tốt nhất riêng cho từng trang, không lấy top chung rồi bỏ sót trang của graph.
+    best = {}
+    for chunk, score in zip(retriever.chunks, scores):
+        slug = chunk["slug"]
+        if slug not in best or score > best[slug][0]:
+            best[slug] = (score, chunk)
+    known = set(best)
+    tokens = set(tokenize(question))
+    facts = [(u, v, data) for u, v, data in edges
+             if data.get("layer") == "llm" or data.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    facts.sort(key=lambda edge: (-_edge_score(edge[2], tokens, g, edge[0], edge[1]),
+                                edge[0], edge[1], edge[2].get("relation", ""),
+                                edge[2].get("source", ""), edge[2].get("evidence", "")))
+    lines = []
+    cited = []
+    citations = Counter()
+    for u, v, data in facts[:MAX_FACTS]:
+        sources = [data["source"]] if data.get("source") in known else []
+        # Cạnh suy ra không có một trang nguồn duy nhất: dùng các đầu mút Page.
+        if not sources:
+            sources = [node[5:] for node in (u, v) if node.startswith("page:") and node[5:] in known]
+        sources = list(dict.fromkeys(sources))
+        citations.update(sources)
+        cited.extend(sources)
+        source_text = " ".join(f"[{slug}]" for slug in sources)
+        evidence = f" {json.dumps(data['evidence'], ensure_ascii=False)}" if data.get("evidence") else ""
+        lines.append(f"{_label(g, u)} -[{data['relation']}]-> {_label(g, v)} {source_text}{evidence}")
+    reached = [node[5:] for node in nodes if node.startswith("page:") and node[5:] in best]
+    ranked_pages = sorted(reached, key=lambda slug: (-citations[slug], -best[slug][0], slug))[:MAX_PAGES]
+    for slug in ranked_pages:
+        lines.append(f"[{slug}] {best[slug][1]['text']}")
+    return "\n\n".join(lines), list(dict.fromkeys(cited + ranked_pages))
 
 
-# --------------------------------------------------------------------------- answer
+# --- Tạo câu trả lời
 def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
-    """GraphRAG answer. hybrid=True also appends the flat-RAG top-4 chunks (graph + text)."""
+    """Trả lời bằng GraphRAG: chọn seed -> mở rộng -> chuyển thành văn bản -> generate.
+    hybrid=True bổ sung từ top-4 chunk flat những chunk thuộc trang chưa có trong pages.
+    Trả về answer, pages, tối đa 10 seed để xem nhanh, kích thước đồ thị con và token ngữ cảnh.
+    """
     g = graph()
     start = seeds(question, g)
     nodes, edges = expand(g, start, hops)
@@ -98,7 +168,9 @@ def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
 
 
 def related(entity: str, g=None) -> list[str]:
-    """Every semantic (llm-layer) edge touching an entity, for exploration in class."""
+    """Tìm thực thể có nhãn chuẩn hóa khớp entity rồi liệt kê mọi cạnh lớp llm đi vào/ra.
+    Trả về danh sách chuỗi quan hệ kèm nguồn, đã bỏ trùng và sắp xếp; dùng khám phá đồ thị.
+    """
     g = g or graph()
     key = canon(entity)
     nodes = [n for n, d in g.nodes(data=True) if canon(d.get("label", "")) == key]

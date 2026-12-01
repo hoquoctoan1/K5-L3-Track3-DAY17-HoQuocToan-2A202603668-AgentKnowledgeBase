@@ -1,18 +1,13 @@
-"""Part 7 — Benchmark every system on the same questions with the same generator.
-
-    python -m kb.benchmark                              # all systems, all questions
-    python -m kb.benchmark --systems flat,agentic --ids q01,q11
-    python -m kb.benchmark --report                     # only rebuild out/benchmark.md
-
-Metrics per (question, system): judged accuracy (0 / 0.5 / 1), gold-page recall of the pages
-the system put in front of the generator, latency, tokens, cost. Indexing cost (wiki, graph)
-comes from out/index_costs.json. Results are appended to out/bench_results.jsonl, so an
-interrupted run resumes where it stopped.
-"""
+"""Part 7 — So sánh 6 hệ thống trên cùng bộ câu hỏi.
+Đo điểm judge 0/0.5/1, recall trang chuẩn, thời gian, token và chi phí trả lời.
+Chi phí judge không cộng vào chi phí hệ thống; chi phí index đọc riêng từ index_costs.json.
+Ghi nối out/bench_results.jsonl để chạy tiếp, xuất bảng out/benchmark.md.
+Chạy nhỏ: --systems flat,agentic --ids q01,q11."""
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -24,6 +19,8 @@ ABSTAIN = "the documentation does not cover this"
 
 
 def _systems() -> dict:
+    """Tạo bảng tên hệ thống -> hàm trả lời.
+    Sáu tên gồm closed_book, flat, agentic, wiki, graph và hybrid; hybrid bật cờ của GraphRAG."""
     from . import agentic_rag, compile_wiki, flat_rag, graph_rag
     return {
         "closed_book": flat_rag.closed_book,
@@ -36,15 +33,18 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
+    """Đọc danh sách câu hỏi đánh giá từ data/questions.json.
+    Không sửa dữ liệu này; gold_pages chỉ phục vụ đo lường, không đưa vào retrieval."""
     return json.loads((config.DATA / "questions.json").read_text())
 
 
-# --------------------------------------------------------------------------- metrics
+# --- Chỉ số đánh giá
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
-    """Fraction of gold pages that appear in `pages`. None when there are no gold pages
-    (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    """Đo tỷ lệ trang chuẩn gold được tìm thấy trong pages.
+    Trả về số thực; nếu gold rỗng thì trả về None để câu không có đáp án không làm lệch trung bình.
+    Dùng tập hợp để trang lặp lại không làm tăng recall."""
+    expected = set(gold)
+    return len(set(pages) & expected) / len(expected) if expected else None
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -61,22 +61,41 @@ Ignore citation format and wording."""
 
 
 def judge(q: dict, answer: str) -> dict:
-    """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
-    Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
-    scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    """Dùng model strong chấm câu trả lời theo đáp án tham chiếu.
+    Trả về dict score thuộc {0, 0.5, 1} và reason là chuỗi.
+    Câu không có đáp án mà chứa ABSTAIN được điểm 1, không cần gọi LLM.
+    Các trường hợp khác dùng JUDGE_SYSTEM, đọc JSON và đưa điểm lạ về mức hợp lệ gần nhất.
+    JSON lỗi hoặc điểm không phải số hữu hạn dùng điểm dự phòng 0."""
+    if q.get("type") == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Answer abstains for an unanswerable question."}
+    prompt = (f"Question: {q['question']}\nType: {q.get('type', '')}\n"
+              f"Reference answer: {q['expected']}\n\nCandidate answer:\n{answer}")
+    response = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=300)
+    verdict = llm.parse_json(response, default={})
+    if not isinstance(verdict, dict):
+        verdict = {}
+    try:
+        score = float(verdict.get("score", 0))
+        if not math.isfinite(score):
+            score = 0.0
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda allowed: abs(allowed - score))
+    return {"score": score, "reason": str(verdict.get("reason") or "Invalid judge response; default score applied.")}
 
 
-# --------------------------------------------------------------------------- run
+# --- Chạy thí nghiệm
 def run_one(system: str, fn, q: dict) -> dict:
-    """Run one system on one question, measuring only the system (judge usage excluded)."""
+    """Chạy một hệ thống fn trên một câu hỏi q và thu kết quả đánh giá.
+    Đo usage/latency của hệ thống riêng, loại chi phí judge khỏi số liệu trả lời.
+    Lỗi hệ thống được ghi thành error và điểm 0; trả về dict gồm đáp án, nguồn, recall,
+    điểm, thời gian, token, chi phí và giá token tại lúc chạy."""
     llm.reset_usage()
     t0 = time.perf_counter()
     try:
         out = fn(q["question"])
         error = None
-    except Exception as e:                                   # a broken system must not kill the run
+    except Exception as e:                                   # Ghi lỗi của một hệ thống để các lượt khác vẫn tiếp tục
         out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
@@ -87,15 +106,21 @@ def run_one(system: str, fn, q: dict) -> dict:
             "score": verdict["score"], "reason": verdict["reason"], "error": error,
             "latency_s": round(latency, 2), "llm_seconds": round(u.seconds, 2), "calls": u.calls,
             "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+            "cached_calls": u.cached_calls,
+            "provider": config.LLM_PROVIDER, "model_strong": config.MODEL_STRONG,
+            "model_fast": config.MODEL_FAST,
             "cost_usd": round(u.cost_usd(), 5),
-            # USD per 1M tokens (in, out) for the tiers this run used, so the report states the
-            # prices the cost was computed with rather than whatever .env holds at report time.
+            # Lưu giá USD/triệu token vào và ra của các tầng model tại lúc chạy;
+            # báo cáo dùng giá đã lưu, tránh lấy nhầm giá .env bị đổi sau đó.
             "price": {t: list(config.PRICE[t]) for t, (tin, tout) in u.by_tier.items() if tin or tout},
             "steps": out.get("steps"),
             "context_tokens": out.get("context_tokens")}
 
 
 def run(systems: list[str], ids: list[str] | None = None) -> None:
+    """Chạy các hệ thống được chọn trên toàn bộ câu hỏi hoặc tập ids.
+    Kiểm tra tên hệ thống, bỏ cặp system/id đã có trong RESULTS rồi chạy song song.
+    Ghi nối từng kết quả JSONL và flush ngay để có thể chạy tiếp khi bị ngắt."""
     table = _systems()
     unknown = set(systems) - set(table)
     if unknown:
@@ -114,20 +139,24 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
                   f"recall={row['recall']} {row['latency_s']}s" + (f"  ERROR {row['error']}" if row["error"] else ""))
 
 
-# --------------------------------------------------------------------------- report
+# --- Tạo bảng báo cáo
 def _mean(xs):
+    """Tính trung bình các giá trị khác None; không có giá trị hợp lệ thì trả về None."""
     xs = [x for x in xs if x is not None]
     return sum(xs) / len(xs) if xs else None
 
 
 def _fmt(x, pct=False, nd=2):
+    """Định dạng số để đưa vào bảng: None thành dấu gạch, pct=True thành phần trăm,
+    còn lại là số thập phân với nd chữ số sau dấu chấm."""
     if x is None:
         return "–"
     return f"{100 * x:.0f}%" if pct else f"{x:.{nd}f}"
 
 
 def _price_line(rows) -> str:
-    """One line naming the prices the rows were costed at; flags tiers priced inconsistently."""
+    """Tổng hợp các mức giá token đã lưu trong từng dòng kết quả, theo strong/fast.
+    Cảnh báo khi cùng tầng dùng nhiều mức giá hoặc có dòng chưa ghi giá; trả về chuỗi mô tả."""
     seen = defaultdict(set)
     for r in rows:
         if "price" not in r:
@@ -146,10 +175,14 @@ def _price_line(rows) -> str:
 
 
 def report() -> str:
+    """Đọc kết quả đã lưu và tạo out/benchmark.md; không gọi model.
+    Nếu một cặp system/id có nhiều dòng thì dùng dòng cuối. Tổng hợp theo hệ thống,
+    loại câu, chi phí index và điểm từng câu. Bỏ None khi tính trung bình recall.
+    Latency báo cáo lấy max(thời gian đồng hồ, thời gian LLM đã ghi); trả về toàn bộ Markdown."""
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
     rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
-    latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
+    latest = {(r["system"], r["id"]): r for r in rows}          # Nếu trùng system/id, lấy kết quả ghi sau cùng
     by_sys = defaultdict(list)
     for r in latest.values():
         by_sys[r["system"]].append(r)
@@ -166,7 +199,7 @@ def report() -> str:
         lines.append(f"| {s} | {_fmt(_mean(r['score'] for r in rs), True)} | {_fmt(_mean(r['recall'] for r in rs), True)} "
                      f"| {_fmt(_mean(max(r['latency_s'], r['llm_seconds']) for r in rs))} | {_fmt(_mean(r['calls'] for r in rs), nd=1)} "
                      f"| {_fmt(_mean(r['input_tokens'] for r in rs), nd=0)} / {_fmt(_mean(r['output_tokens'] for r in rs), nd=0)} "
-                     f"| {_fmt(_mean(r['cost_usd'] for r in rs), nd=4)} | {sum(bool(r['error']) for r in rs)} |")
+                     f"| {_fmt(_mean(r['cost_usd'] for r in rs), nd=6)} | {sum(bool(r['error']) for r in rs)} |")
     lines += ["", "## Accuracy by question type", "", "| type | " + " | ".join(order) + " |",
               "|---|" + "---|" * len(order)]
     for t in types:

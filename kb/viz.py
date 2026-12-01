@@ -1,9 +1,7 @@
-"""Optional — render (part of) the knowledge graph as one self-contained HTML file.
-
-    python -m kb.viz                         # semantic layer + pages -> out/graph.html
-    python -m kb.viz --entity "map mode" --hops 2
-
-Opens in any browser; vis-network is loaded from a CDN (needs internet once).
+"""Công cụ tùy chọn: vẽ một phần đồ thị thành out/graph.html để mở bằng trình duyệt.
+Chạy: python -m kb.viz --entity "map mode" --hops 2.
+Màu thể hiện loại node, nhãn cạnh thể hiện quan hệ; bấm cạnh xem bằng chứng.
+HTML tải vis-network từ CDN nên cần mạng để hiển thị thư viện.
 """
 from __future__ import annotations
 
@@ -32,6 +30,11 @@ net.on('click', p => { if (p.edges.length) { const e = edges.get(p.edges[0]);
 
 
 def subgraph_nodes(g, entity: str | None, hops: int) -> set[str]:
+    """Chọn tập node để vẽ từ đồ thị g.
+    Không có entity: lấy hai đầu các cạnh LLM, nếu không có thì lấy các node Page.
+    Có entity: tìm nhãn chứa tên chuẩn hóa rồi mở rộng cả hai chiều tối đa hops bước,
+    bỏ các quan hệ trong HIDE. Trả về tập id node.
+    """
     if not entity:
         return {n for u, v, d in g.edges(data=True) if d.get("layer") == "llm" for n in (u, v)} \
             or {n for n, d in g.nodes(data=True) if d.get("type") == "Page"}
@@ -50,6 +53,11 @@ def subgraph_nodes(g, entity: str | None, hops: int) -> set[str]:
 
 
 def render(entity: str | None = None, hops: int = 2, out=None) -> str:
+    """Đọc đồ thị, chọn vùng cần vẽ, chuyển node/cạnh thành JSON cho mẫu HTML.
+    Ẩn quan hệ trong HIDE, đặt màu theo loại node; bấm cạnh để xem nguồn/evidence.
+    Ghi file out hoặc mặc định out/graph.html, trả về chuỗi đường dẫn và số node/cạnh.
+    Trang HTML dùng thư viện vis-network qua CDN nên trình duyệt cần mạng để tải thư viện.
+    """
     g = load()
     keep = subgraph_nodes(g, entity, hops)
     nodes = [{"id": n, "label": d.get("label", n)[:40], "color": COLORS.get(d.get("type"), "#888"),

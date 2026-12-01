@@ -1,0 +1,82 @@
+{
+  "wiki": {
+    "pages": 110,
+    "topics": 22,
+    "duplicates": 16,
+    "conflict_lines": 15,
+    "calls": 132,
+    "input_tokens": 202120,
+    "output_tokens": 51655,
+    "llm_seconds": 473.7,
+    "cost_usd": 0.046,
+    "provider": "openai",
+    "model_fast": "gpt-6-luna",
+    "model_strong": "gpt-6-luna",
+    "reasoning_effort": "none",
+    "prices": {
+      "strong": [
+        0.1,
+        0.5
+      ],
+      "fast": [
+        0.1,
+        0.5
+      ]
+    },
+    "fresh_api": true
+  },
+  "graph": {
+    "nodes": 1027,
+    "edges": 3742,
+    "node_types": {
+      "Symbol": 266,
+      "Value": 139,
+      "Feature": 132,
+      "Option": 115,
+      "Page": 110,
+      "Component": 83,
+      "Method": 64,
+      "Library": 40,
+      "Mode": 30,
+      "Event": 26,
+      "Section": 11,
+      "Object": 11
+    },
+    "relations": {
+      "MENTIONED_IN": 1089,
+      "RELATED": 636,
+      "MENTIONS": 434,
+      "LINKS_TO": 347,
+      "CONFIGURED_BY": 293,
+      "MEMBER_OF": 256,
+      "DEFAULT_IS": 155,
+      "REQUIRES": 141,
+      "IN_SECTION": 110,
+      "NEXT": 95,
+      "PART_OF": 85,
+      "INCOMPATIBLE_WITH": 37,
+      "ALTERNATIVE_TO": 30,
+      "IGNORES": 19,
+      "REPLACED_BY": 15
+    },
+    "calls": 110,
+    "input_tokens": 138833,
+    "output_tokens": 54636,
+    "llm_seconds": 412.7,
+    "cost_usd": 0.0412,
+    "provider": "openai",
+    "model_strong": "gpt-6-luna",
+    "reasoning_effort": "none",
+    "prices": {
+      "strong": [
+        0.1,
+        0.5
+      ],
+      "fast": [
+        0.1,
+        0.5
+      ]
+    },
+    "fresh_api": true
+  }
+}

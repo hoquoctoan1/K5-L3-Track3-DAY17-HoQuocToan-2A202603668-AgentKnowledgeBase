@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Kiểm tra môi trường trước buổi học: Python, thư viện, corpus và cấu hình provider.
-
-    python check_setup.py
-
-In OK cho từng mục; mục nào THIẾU thì làm theo gợi ý kèm theo. Không in giá trị key.
-"""
+"""Kiểm tra môi trường lab: Python, thư viện, corpus và cấu hình provider.
+Chạy python check_setup.py; không gọi API, không in giá trị key.
+Nếu terminal lỗi hiển thị tiếng Việt, chạy python -X utf8 check_setup.py."""
 from __future__ import annotations
 
 import importlib
@@ -28,13 +25,15 @@ PROVIDER_NEEDS = {
 
 
 def kiem(ten: str, ok: bool, goi_y: str = "") -> bool:
-    """In một dòng kết quả kiểm tra và trả lại ``ok``."""
+    """In một dòng OK hoặc THIẾU cho hạng mục ten.
+    Nếu thiếu thì in goi_y; trả về chính ok để cộng dồn trạng thái kiểm tra."""
     print(f"  [{'OK' if ok else 'THIẾU'}] {ten}" + ("" if ok else f"  → {goi_y}"))
     return ok
 
 
 def co_thu_vien(mod: str) -> bool:
-    """True nếu nhập được thư viện ``mod``."""
+    """Thử import thư viện tên mod; trả về True nếu được, False khi gặp ImportError.
+    Không cài thư viện và không gọi API."""
     try:
         importlib.import_module(mod)
     except ImportError:
@@ -43,7 +42,10 @@ def co_thu_vien(mod: str) -> bool:
 
 
 def main() -> None:
-    """Chạy các kiểm tra và thoát với mã 1 nếu có mục thiếu."""
+    """Kiểm tra Python >= 3.11, thư viện, 110 trang corpus và 25 câu hỏi.
+    Đọc provider/model từ config và kiểm biến key có tồn tại, không in giá trị key.
+    Kiểm thêm thư viện/provider, credentials hoặc CLI tương ứng và .gitignore.
+    Thoát mã 0 khi đủ, mã 1 khi thiếu. Không gọi API nên chưa xác thực key/model dùng được."""
     print("Kiểm tra môi trường Day 17 · Track 3 — Agent Knowledge Base")
     tot = kiem(f"Python {sys.version_info.major}.{sys.version_info.minor} (cần 3.11+)",
                sys.version_info >= (3, 11), "cài Python 3.11 trở lên (3.10 hết hỗ trợ từ 10/2026)")

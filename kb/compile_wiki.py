@@ -1,16 +1,9 @@
-"""Part 4 — Enrichment + compiled wiki ("LLM wiki", Karpathy 2026).
-
-RAG re-discovers knowledge at every question. A compiled wiki does the reading ONCE:
-
-  1. enrich   - per page: summary, topic tags (closed vocabulary), atomic facts      (fast model)
-  2. dedup    - detect near-duplicate pages (Timeline JS vs Timeline React) by shingles (no LLM)
-  3. compile  - per topic: one article from the member pages' facts PLUS related facts from
-                other pages, with a "Conflicts" section when sources disagree        (strong model)
-  4. lint     - collect every conflict into data/wiki/_lint.md; write data/wiki/index.md
-
-    python -m kb.compile_wiki              # build data/wiki/ (~110 fast + ~25 strong calls)
-    python -m kb.compile_wiki --ask "Does PDF export need a third-party library?"
-"""
+"""Part 4 — Đọc tài liệu trước và biên soạn wiki theo chủ đề.
+Luồng: ghi chú từng trang bằng model fast -> lọc trang gần trùng -> gom fact theo
+22 chủ đề -> model strong viết bài có nguồn và mâu thuẫn -> lưu data/wiki.
+Fact là một phát biểu độc lập; shingle là cụm từ liên tiếp dùng so độ giống.
+page_notes tạo ghi chú, find_near_duplicates lọc lặp, compile_topic viết bài có nguồn.
+Chạy thử: python -m kb.compile_wiki --limit 10; chạy đủ thì bỏ --limit."""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +19,7 @@ from .crawl import load_pages
 from .flat_rag import generate
 from .retriever import BM25, Retriever, tokenize
 
-# Closed topic vocabulary: a fixed list keeps tagging consistent across 110 pages.
+# Danh sách chủ đề cố định giúp gắn nhãn nhất quán trên toàn corpus.
 TOPICS = {
     "getting-started": "installing and importing Nexus, chart basics, architecture, first chart",
     "frameworks": "using Nexus with React, Angular, Vue, plain JavaScript; component references",
@@ -81,16 +74,44 @@ Structure:
 NOTES_FILE = config.OUT / "page_notes.json"
 
 
-# ------------------------------------------------------------------- 1. enrich
+# --- 1. Tạo ghi chú từng trang
 def page_notes(page: dict) -> dict:
-    """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
-    ['getting-started']) and facts (list of str) for one page. Use the fast tier.
-    Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    """Dùng model fast tạo ghi chú cho một trang với NOTES_SYSTEM.
+    Gửi title, slug, section, khoảng 6000 ký tự markdown đầu và danh sách TOPICS.
+    Trả về summary, topics và facts (danh sách chuỗi). Chỉ chấp nhận topic trong TOPICS.
+    Topic dự phòng là examples cho trang ví dụ, getting-started cho trang khác.
+    Phản hồi JSON lỗi dùng giá trị dự phòng, không tự bịa fact."""
+    prompt = (
+        f"Allowed topics:\n{json.dumps(TOPICS, ensure_ascii=False)}\n\n"
+        f"Title: {page['title']}\nSlug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\nMarkdown:\n{page['markdown'][:6000]}"
+    )
+    raw = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1200)
+    notes = llm.parse_json(raw, default={})
+    if not isinstance(notes, dict):
+        notes = {}
+
+    # Kiểm tra kiểu trước khi lọc để chuỗi không bị hiểu thành danh sách ký tự.
+    candidates = notes.get("topics", [])
+    topics = list(dict.fromkeys(
+        t for t in candidates if isinstance(t, str) and t in TOPICS
+    ))[:3] if isinstance(candidates, list) else []
+    if not topics:
+        topics = ["examples" if page.get("section") == "examples" else "getting-started"]
+    candidates = notes.get("facts", [])
+    facts = list(dict.fromkeys(
+        fact.strip() for fact in candidates if isinstance(fact, str) and fact.strip()
+    ))[:10] if isinstance(candidates, list) else []
+    summary = notes.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        summary = page["title"]
+    return {"summary": " ".join(summary.split()[:30]), "topics": topics, "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
+    """Tạo ghi chú cho các trang chưa có trong out/page_notes.json bằng xử lý song song.
+    Giữ lại ghi chú đã lưu để tránh gọi lại model; cập nhật file rồi trả về dict slug -> ghi chú
+    chỉ cho các trang đầu vào."""
     cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
@@ -101,44 +122,81 @@ def enrich(pages: list[dict]) -> dict[str, dict]:
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
-# -------------------------------------------------------------------- 2. dedup
+# --- 2. Phát hiện trang gần trùng
 def shingles(text: str, n: int = 5) -> set[str]:
+    """Đổi văn bản thành tập các cụm n từ liên tiếp (mặc định 5 từ).
+    Chuyển chữ thường, chỉ lấy chữ a-z và số; dùng tập để bỏ cụm trùng.
+    Nếu không đủ n từ thì trả về tập rỗng; dùng để đo độ giống Jaccard."""
     words = re.findall(r"[a-z0-9]+", text.lower())
     return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
 
 
 def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str, str]:
-    """Map each duplicate slug -> its canonical slug.
+    """Tìm trang gần trùng bằng Jaccard trên shingle 5 từ.
+    Chỉ so sánh trang khác section; xem là gần trùng khi độ giống >= threshold.
+    Trả về dict slug_bản_sao -> slug_bản_chính; trong một cặp chọn slug đứng trước
+    theo thứ tự từ điển làm bản chính. Không ánh xạ một bản chính sang trang khác.
+    Mỗi bản sao phải giống trực tiếp bản chính, không suy diễn theo chuỗi bắc cầu."""
+    if not 0 <= threshold <= 1:
+        raise ValueError("threshold phải nằm trong [0, 1]")
+    ordered = sorted(pages, key=lambda page: page["slug"])
+    fingerprints = {page["slug"]: shingles(page["markdown"]) for page in ordered}
+    duplicates: dict[str, str] = {}
+    for i, canonical in enumerate(ordered):
+        slug = canonical["slug"]
+        if slug in duplicates:
+            continue
+        left = fingerprints[slug]
+        if not left:
+            continue
+        for candidate in ordered[i + 1:]:
+            other = candidate["slug"]
+            if other in duplicates or canonical.get("section") == candidate.get("section"):
+                continue
+            right = fingerprints[other]
+            if not right:
+                continue
+            similarity = len(left & right) / len(left | right)
+            if similarity >= threshold:
+                duplicates[other] = slug
+    return duplicates
 
-    Two pages are near-duplicates when the Jaccard similarity of their 5-word shingles is
-    >= threshold. The canonical page of a pair is the one whose slug sorts first
-    (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
-    to keep it fast. Never map a canonical page to something else.
-    """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
 
-
-# ------------------------------------------------------------------ 3. compile
+# --- 3. Biên soạn wiki
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
                   duplicates: list[tuple[str, str]]) -> str:
-    """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
-
-    member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
-    topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
-    """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    """Dùng model strong và COMPILE_SYSTEM viết một bài wiki cho topic.
+    member_facts và related_facts gồm các cặp (slug, fact); nhóm related đến từ trang
+    không gắn topic này, giúp phát hiện mâu thuẫn giữa các trang.
+    duplicates gồm các cặp (bản_sao, bản_chính). Trả về bài Markdown có nguồn [slug]
+    và dòng CONFLICT: khi nguồn bất đồng; chất lượng cần kiểm chứng ở trang gốc."""
+    # Giữ nguồn ngay cạnh từng fact; không gộp các khẳng định bất đồng thành một ý.
+    members = "\n".join(f"[{slug}] {fact}" for slug, fact in member_facts)
+    related = "\n".join(f"[{slug}] {fact}" for slug, fact in related_facts)
+    duplicate_notes = "\n".join(f"[{dup}] duplicate of [{canonical}]" for dup, canonical in duplicates)
+    prompt = (
+        f"Topic: {topic}\nDescription: {TOPICS[topic]}\n\n"
+        f"Member facts:\n{members or '(none)'}\n\n"
+        f"Related facts from other topics:\n{related or '(none)'}\n\n"
+        f"Near-duplicate pages (metadata, not additional facts):\n{duplicate_notes or '(none)'}\n\n"
+        "Compare claims across source pages. Keep source citations and explicitly mark conflicts."
+    )
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=2500).strip()
 
 
 def build(limit: int | None = None) -> dict:
+    """Điều phối biên dịch wiki: đọc trang -> ghi chú -> phát hiện gần trùng -> gom chủ đề.
+    Tìm thêm fact khác chủ đề bằng BM25 rồi biên dịch các bài song song.
+    Xóa các file .md wiki cũ, ghi bài mới, index.md và _lint.md tổng hợp mâu thuẫn.
+    Trả về thống kê token, chi phí, số trang/chủ đề. Có limit chỉ là chạy thử:
+    wiki bị thay bằng dữ liệu giới hạn và chi phí không được ghi vào index_costs.json."""
     pages = load_pages()[:limit] if limit else load_pages()
     llm.reset_usage()
     notes = enrich(pages)
     dup = find_near_duplicates(pages)
     print(f"  {len(dup)} near-duplicate pages (e.g. {next(iter(dup.items()), None)})")
 
-    # all facts, searchable, for cross-topic lookups
+    # Lập chỉ mục mọi fact không thuộc trang bản sao để tìm thông tin xuyên chủ đề
     all_facts = [(slug, f) for slug, n in notes.items() if slug not in dup for f in n["facts"]]
     fact_index = BM25([tokenize(f) for _, f in all_facts])
 
@@ -185,15 +243,20 @@ def build(limit: int | None = None) -> dict:
 
 
 def _save_index_cost(name: str, stats: dict) -> None:
+    """Đọc out/index_costs.json nếu đã có, cập nhật thống kê cho name rồi ghi lại.
+    Giữ các mục khác (ví dụ wiki hoặc graph) để tổng hợp chi phí index một lần."""
     path = config.OUT / "index_costs.json"
     data = json.loads(path.read_text()) if path.exists() else {}
     data[name] = stats
     path.write_text(json.dumps(data, indent=2))
 
 
-# --------------------------------------------------------------------- 4. ask
+# --- 4. Hỏi đáp trên wiki
 @lru_cache(maxsize=1)
 def _wiki_retriever() -> Retriever:
+    """Tạo và lưu trong bộ nhớ bộ tìm kiếm BM25 trên các bài wiki đã biên dịch.
+    Bỏ index.md và file bắt đầu bằng _. Đọc tiêu đề, chia theo heading; tắt embedding.
+    Nếu chưa có bài wiki thì báo cần chạy compile_wiki trước."""
     pages = []
     for path in sorted(config.WIKI_DIR.glob("*.md")):
         if path.name.startswith("_") or path.name == "index.md":
@@ -207,6 +270,9 @@ def _wiki_retriever() -> Retriever:
 
 
 def answer(question: str, k: int = 6) -> dict:
+    """Tìm k chunk trong wiki, ghép ngữ cảnh rồi gọi generate trả lời question.
+    Trích slug trang gốc trong ngữ cảnh để đo recall với corpus ban đầu.
+    Trả về answer, pages (nguồn gốc), wiki_pages (bài wiki), context_tokens ước lượng."""
     chunks = _wiki_retriever().search(question, k)
     context = "\n\n".join(f"[{c['slug']}] {c['text']}" for c in chunks)
     known = {p["slug"] for p in load_pages()}
